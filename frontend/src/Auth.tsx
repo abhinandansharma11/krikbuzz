@@ -19,7 +19,7 @@ const titles: Record<Step, string> = {
 };
 const actions: Record<Step, string> = {
   login: "Sign in",
-  signup: "Send verification code",
+  signup: "Create account",
   verify: "Verify and sign in",
   forgot: "Send reset code",
   "reset-code": "Verify code",

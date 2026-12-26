@@ -35,11 +35,13 @@ test("buckets", () => {
 });
 test("unsupported questions refused", async () =>
   assert.match(await answer(fresh(), "Who scored 999 yesterday?"), /can’t/));
-test("API and 50 simultaneous sockets", { timeout: 60000 }, async (t) => {
+
+async function fixture(t) {
   const schema = "test_" + Date.now();
   const db = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await db.connect();
   await db.query("CREATE SCHEMA " + schema);
+  await db.query("SET search_path TO " + schema);
   const mailbox = [];
   const smtp = new SMTPServer({
     disabledCommands: ["STARTTLS", "AUTH"],
@@ -57,40 +59,16 @@ test("API and 50 simultaneous sockets", { timeout: 60000 }, async (t) => {
   await once(smtp.listen(0, "127.0.0.1"), "listening");
   async function readCode(to, action) {
     for (let i = 0; i < 100; i++) {
-      const item = mailbox.find((mail) => mail.to === to && mail.message.includes(action + " on Krikbuzz Live"));
-      if (item) return item.message.match(/Krikbuzz Live:\s*(\d{6})/)?.[1];
+      const index = mailbox.findIndex((mail) => mail.to === to && mail.message.includes(action + " on Krikbuzz Live"));
+      if (index !== -1) return mailbox.splice(index, 1)[0].message.match(/Krikbuzz Live:\s*(\d{6})/)?.[1];
       await wait(30);
     }
     assert.fail("No email received for " + action);
   }
-  let child = spawn(process.execPath, ["backend/dist/server.js"], {
-    env: {
-      ...process.env,
-      PORT: 38187,
-      PGOPTIONS: "-c search_path=" + schema,
-      ADMIN_EMAIL: "a@test.org",
-      ADMIN_PASSWORD: "test-password",
-      AI_KEY: "",
-      REDIS_URL: "",
-      VAPID_PUBLIC: "",
-      SMTP_HOST: "127.0.0.1",
-      SMTP_PORT: smtp.server.address().port,
-      SMTP_USER: "",
-      SMTP_PASS: "",
-      SMTP_FROM: "mail@test.org",
-    },
-    stdio: ["ignore", "pipe", "inherit"],
-  });
-  let sockets = [];
-  t.after(async () => {
-    for (let s of sockets) s.terminate();
-    child.kill();
-    smtp.close();
-    await db.query("DROP SCHEMA " + schema + " CASCADE");
-    await db.end();
-  });
-  await once(child.stdout, "data");
-  let call = (url, body, token) =>
+  let child;
+  const sockets = [];
+  const base = "matches/demo/";
+  const call = (url, body, token) =>
     fetch("http://127.0.0.1:38187/api/" + url, {
       method: body ? "POST" : "GET",
       headers: {
@@ -99,7 +77,186 @@ test("API and 50 simultaneous sockets", { timeout: 60000 }, async (t) => {
       },
       body: JSON.stringify(body),
     });
-  let base = "matches/demo/";
+  async function stop() {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    const closed = once(child, "exit");
+    child.kill();
+    await closed;
+  }
+  async function start({ mode, smtpEnabled = false, invalid = false, voiceStub = false } = {}) {
+    await stop();
+    const env = {
+      ...process.env,
+      PORT: 38187,
+      PGOPTIONS: "-c search_path=" + schema,
+      ADMIN_EMAIL: "a@test.org",
+      ADMIN_PASSWORD: "test-password",
+      AI_KEY: voiceStub ? "voice-test-token" : "",
+      AI_URL: voiceStub ? "https://api.cloudflare.com/client/v4/accounts/" + "0".repeat(32) + "/ai/v1/chat/completions" : "",
+      REDIS_URL: "",
+      VAPID_PUBLIC: "",
+      SMTP_HOST: smtpEnabled ? "127.0.0.1" : "",
+      SMTP_PORT: smtp.server.address().port,
+      SMTP_USER: "",
+      SMTP_PASS: "",
+      SMTP_FROM: smtpEnabled ? "mail@test.org" : "",
+    };
+    if (mode === undefined) delete env.REQUIRE_EMAIL_VERIFICATION;
+    else env.REQUIRE_EMAIL_VERIFICATION = mode;
+    const preload = `globalThis.fetch = async (url, request) => {
+      if (String(url).endsWith("/run/@cf/openai/whisper-large-v3-turbo")) {
+        if (!JSON.parse(request.body).audio) return new Response(null, { status: 400 });
+        return Response.json({ success: true, result: { text: "What is the score?" } });
+      }
+      if (String(url).endsWith("/ai/v1/chat/completions"))
+        return Response.json({ choices: [{ message: { content: "0" } }] });
+      throw Error("Unexpected outbound test request");
+    };`;
+    const args = voiceStub ? ["--import", "data:text/javascript," + encodeURIComponent(preload)] : [];
+    child = spawn(process.execPath, [...args, "backend/dist/server.js"], {
+      env, stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    if (invalid) {
+      const [code] = await once(child, "close");
+      assert.notEqual(code, 0);
+      assert.match(stderr, /REQUIRE_EMAIL_VERIFICATION must be true or false/);
+      return;
+    }
+    for (let i = 0; i < 100; i++) {
+      if (child.exitCode !== null) assert.fail(stderr);
+      try {
+        if ((await call("health")).ok) return;
+      } catch {
+        // The isolated server is still starting.
+      }
+      await wait(100);
+    }
+    assert.fail("The isolated API server did not start.");
+  }
+  t.after(async () => {
+    for (let s of sockets) s.terminate();
+    await stop();
+    smtp.close();
+    await db.query("DROP SCHEMA " + schema + " CASCADE");
+    await db.end();
+  });
+  return { db, start, call, base, sockets, readCode };
+}
+
+const originalPassword = "test-password";
+const askScore = { question: "What is the score?" };
+
+async function checkPasswordReset({ call, base, readCode }, email, sessions) {
+  const password = "new-test-password";
+  const known = await call("auth/forgot-password", { email });
+  const unknown = await call("auth/forgot-password", { email: "unknown@test.org" });
+  assert.equal(known.status, 202);
+  assert.equal(unknown.status, 202);
+  assert.deepEqual(await known.json(), await unknown.json());
+  assert.equal((await call("auth/reset-password", { email, password, confirmPassword: password })).status, 400);
+  const code = await readCode(email, "reset your password");
+  assert.match(code, /^\d{6}$/);
+  const wrongCode = code === "000000" ? "000001" : "000000";
+  assert.equal((await call("auth/reset-password/verify", { email, code: wrongCode })).status, 400);
+  const verified = await call("auth/reset-password/verify", { email, code });
+  assert.equal(verified.status, 200);
+  const { token } = await verified.json();
+  assert.equal((await call("auth/reset-password/verify", { email, code })).status, 400);
+  assert.equal((await call("auth/reset-password", { email, token, password, confirmPassword: "different" })).status, 400);
+  const reset = { email, token, password, confirmPassword: password };
+  const resets = await Promise.all([call("auth/reset-password", reset), call("auth/reset-password", reset)]);
+  assert.deepEqual(resets.map((response) => response.status).sort(), [204, 400]);
+  for (const oldToken of sessions)
+    assert.equal((await call(base + "ask", askScore, oldToken)).status, 401);
+  assert.equal((await call("auth/login", { email, password: originalPassword })).status, 401);
+  assert.equal((await call("auth/login", { email, password })).status, 200);
+}
+
+test("standard signup, password recovery, and switching email verification on", { timeout: 90000 }, async (t) => {
+  const setup = await fixture(t);
+  const { db, start, call, base, readCode } = setup;
+  await start();
+  const email = "standard@test.org";
+  const credentials = { email, password: originalPassword };
+  const signup = await call("auth/signup", { ...credentials, name: "Standard Fan", role: "admin" });
+  assert.equal(signup.status, 200);
+  const fan = await signup.json();
+  assert.match(fan.token, /^[a-f0-9]{64}$/);
+  assert.equal(fan.user.email, email);
+  assert.equal(fan.user.role, "fan");
+  assert.equal(fan.user.email_verified, false);
+  assert.equal(fan.verificationRequired, false);
+  const login = await call("auth/login", credentials);
+  assert.equal(login.status, 200);
+  const session = await login.json();
+  assert.match(session.token, /^[a-f0-9]{64}$/);
+  assert.deepEqual(session.user, fan.user);
+  assert.equal(session.verificationRequired, false);
+  assert.equal((await call(base + "ask", askScore, fan.token)).status, 200);
+  assert.equal((await call(base + "chat", { text: "Great match" }, fan.token)).status, 201);
+  const { prediction } = (await (await call("matches")).json())[0];
+  assert.equal((await call(base + "predictions", { ...prediction, bucket: "6-10" }, fan.token)).status, 201);
+  assert.equal((await call(base + "simulate", {}, fan.token)).status, 403);
+  const admin = await (await call("auth/login", { email: "a@test.org", password: originalPassword })).json();
+  assert.equal(admin.user.role, "admin");
+  assert.equal((await call(base + "simulate", {}, admin.token)).status, 200);
+  assert.equal((await call("auth/forgot-password", { email })).status, 503);
+  assert.equal((await db.query("SELECT email_verified FROM users WHERE email=$1", [email])).rows[0].email_verified, false);
+
+  await start({ mode: "invalid", invalid: true });
+  await start({ mode: "false", smtpEnabled: true, voiceStub: true });
+  const voice = await fetch("http://127.0.0.1:38187/api/" + base + "ask/voice", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + fan.token, "Content-Type": "audio/wav" },
+    body: Buffer.from("test audio"),
+  });
+  assert.equal(voice.status, 200);
+  assert.deepEqual(await voice.json(), { transcript: askScore.question });
+  const recoveryEmail = "recovery@test.org";
+  const recoveryCredentials = { email: recoveryEmail, password: originalPassword };
+  const recoveryFan = await (await call("auth/signup", { ...recoveryCredentials, name: "Recovery Fan" })).json();
+  assert.equal(recoveryFan.verificationRequired, false);
+  const recoveryLogin = await (await call("auth/login", recoveryCredentials)).json();
+  await checkPasswordReset(setup, recoveryEmail, [recoveryFan.token, recoveryLogin.token]);
+
+  await start({ mode: "true", smtpEnabled: true });
+  for (const token of [fan.token, session.token]) {
+    assert.equal((await call(base + "ask", askScore, token)).status, 403);
+    assert.equal((await call(base + "chat", { text: "Hello" }, token)).status, 403);
+    assert.equal((await call(base + "predictions", { ...prediction, bucket: "0-5" }, token)).status, 403);
+    assert.equal((await (await call(base + "state", undefined, token)).json()).user, undefined);
+  }
+  assert.equal((await call(base + "simulate", {}, admin.token)).status, 200);
+  const pending = await (await call("auth/login", credentials)).json();
+  assert.equal(pending.verificationRequired, true);
+  assert.equal(pending.user.email_verified, false);
+  let code = await readCode(email, "verify your email");
+  assert.match(code, /^\d{6}$/);
+  assert.equal((await call("auth/verify-email/resend", {}, pending.token)).status, 429);
+  await db.query("UPDATE email_codes SET expires=0,sent_at=0 WHERE uid=$1 AND purpose='verify'", [fan.user.id]);
+  assert.equal((await call("auth/verify-email", { code }, pending.token)).status, 400);
+  assert.equal((await call("auth/verify-email/resend", {}, pending.token)).status, 204);
+  code = await readCode(email, "verify your email");
+  const wrong = code === "000000" ? "000001" : "000000";
+  for (let attempt = 0; attempt < 5; attempt++)
+    assert.equal((await call("auth/verify-email", { code: wrong }, pending.token)).status, 400);
+  assert.equal((await call("auth/verify-email", { code }, pending.token)).status, 400);
+  await db.query("UPDATE email_codes SET sent_at=0 WHERE uid=$1 AND purpose='verify'", [fan.user.id]);
+  assert.equal((await call("auth/verify-email/resend", {}, pending.token)).status, 204);
+  code = await readCode(email, "verify your email");
+  const verified = await (await call("auth/verify-email", { code }, pending.token)).json();
+  assert.equal(verified.verificationRequired, false);
+  assert.equal(verified.user.email_verified, true);
+  assert.equal((await call(base + "ask", askScore, verified.token)).status, 200);
+  assert.equal((await call(base + "ask", askScore, fan.token)).status, 401);
+});
+
+test("API and 50 simultaneous sockets with email verification enabled", { timeout: 60000 }, async (t) => {
+  const setup = await fixture(t);
+  const { start, call, base, sockets, readCode } = setup;
+  await start({ mode: "true", smtpEnabled: true });
   assert.deepEqual(await (await call("health")).json(), { status: "ok" });
   let fan = await (
     await call("auth/signup", {
@@ -196,27 +353,7 @@ test("API and 50 simultaneous sockets", { timeout: 60000 }, async (t) => {
     ).answer,
     /runs/,
   );
-  const email = "b@test.org";
-  const password = "new-test-password";
-  const known = await call("auth/forgot-password", { email });
-  const unknown = await call("auth/forgot-password", { email: "unknown@test.org" });
-  assert.equal(known.status, 202);
-  assert.equal(unknown.status, 202);
-  assert.deepEqual(await known.json(), await unknown.json());
-  assert.equal((await call("auth/reset-password", { email, password, confirmPassword: password })).status, 400);
-  const code = await readCode(email, "reset your password");
-  assert.match(code, /^\d{6}$/);
-  const verified = await call("auth/reset-password/verify", { email, code });
-  assert.equal(verified.status, 200);
-  const { token } = await verified.json();
-  assert.equal((await call("auth/reset-password/verify", { email, code })).status, 400);
-  assert.equal((await call("auth/reset-password", { email, token, password, confirmPassword: "different" })).status, 400);
-  const reset = { email, token, password, confirmPassword: password };
-  const resets = await Promise.all([call("auth/reset-password", reset), call("auth/reset-password", reset)]);
-  assert.deepEqual(resets.map((response) => response.status).sort(), [204, 400]);
-  assert.equal((await call(base + "ask", { question: "What is the score?" }, fan.token)).status, 401);
-  assert.equal((await call("auth/login", { email, password: "test-password" })).status, 401);
-  assert.equal((await call("auth/login", { email, password })).status, 200);
+  await checkPasswordReset(setup, "b@test.org", [fan.token]);
 });
 test("model adapter accepts grounded output and rejects invented numbers", async (t) => {
   const { createServer } = await import("node:http");

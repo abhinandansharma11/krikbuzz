@@ -28,6 +28,10 @@ const codeCooldown = 60_000;
 const invalidCode = "Invalid or expired code. Check your email or request a new code.";
 const deliveryUnavailable = "Email delivery is temporarily unavailable. Try again later.";
 const accountFields = "id,email,name,role,email_verified";
+const verificationMode = process.env.REQUIRE_EMAIL_VERIFICATION ?? "false";
+if (verificationMode !== "true" && verificationMode !== "false")
+  throw Error("REQUIRE_EMAIL_VERIFICATION must be true or false.");
+const needsEmailVerification = (user: Account) => verificationMode === "true" && !user.email_verified;
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const makeToken = () => randomBytes(32).toString("hex");
 const sessionToken = (req: Request) => req.get("authorization")?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1];
@@ -83,9 +87,10 @@ export async function configureAdmin() {
 
 async function newSession(user: Account) {
   const token = makeToken();
-  const expires = Date.now() + (user.email_verified ? 604800000 : 30 * 60_000);
+  const verificationRequired = needsEmailVerification(user);
+  const expires = Date.now() + (verificationRequired ? 30 * 60_000 : 604800000);
   await run("INSERT INTO sessions(token,uid,expires) VALUES(?,?,?)", digest(token), user.id, expires);
-  return { user, token, verificationRequired: !user.email_verified };
+  return { user, token, verificationRequired };
 }
 
 export const loadAccount: RequestHandler = async (req, res, next) => {
@@ -96,7 +101,8 @@ export const loadAccount: RequestHandler = async (req, res, next) => {
       `SELECT ${accountFields} FROM users JOIN sessions ON uid=id WHERE token=? AND expires>?`,
       digest(token), Date.now(),
     );
-    if (req.account?.email_verified) req.user = req.account;
+    // Reapply the current policy even to tokens issued before it changed.
+    if (req.account && !needsEmailVerification(req.account)) req.user = req.account;
   }
   next();
 };
@@ -168,7 +174,7 @@ export function registerAuth(app: Express) {
 
     if (signup) {
       if (typeof name !== "string" || !name.trim() || name.length > 40) return res.sendStatus(400);
-      if (!mailConfigured) return res.status(503).send(deliveryUnavailable);
+      if (verificationMode === "true" && !mailConfigured) return res.status(503).send(deliveryUnavailable);
       const passwordHash = await hash(password);
       const result = await tx(async () => {
         const user: Account | undefined = await one(
@@ -179,7 +185,8 @@ export function registerAuth(app: Express) {
         if (user) return newSession(user);
       }, null);
       if (!result) return res.status(409).send("Email already registered. Sign in or reset your password.");
-      return res.json({ ...result, delivery: await issueCode(result.user, "verify") });
+      const delivery = result.verificationRequired ? await issueCode(result.user, "verify") : undefined;
+      return res.json({ ...result, delivery });
     }
 
     const credentials = await one("SELECT id,hash FROM users WHERE email=?", email);
