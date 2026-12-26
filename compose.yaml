@@ -1,0 +1,31 @@
+x-api: &api
+  build: .
+  env_file: .env
+  environment:
+    DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/krikbuzz
+    PORT: 3000
+    REDIS_URL: redis://redis:6379
+  depends_on:
+    db: {condition: service_healthy}
+    redis: {condition: service_started}
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: krikbuzz
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U postgres -d krikbuzz"]
+      interval: 3s
+      retries: 25
+    volumes: [scores:/var/lib/postgresql/data]
+  redis:
+    image: redis:7-alpine
+  first:
+    <<: *api
+    ports: ["3000:3000"]
+  second:
+    <<: *api
+    ports: ["3001:3000"]
+volumes:
+  scores:

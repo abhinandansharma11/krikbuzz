@@ -1,0 +1,16 @@
+{
+  "name": "krikbuzz",
+  "private": true,
+  "workspaces": [
+    "frontend",
+    "backend"
+  ],
+  "scripts": {
+    "build": "npm run build -w frontend && npm run build -w backend",
+    "start": "node --env-file-if-exists=.env backend/dist/server.js",
+    "test": "node --env-file-if-exists=.env --test test.mjs"
+  },
+  "devDependencies": {
+    "smtp-server": "^3.23.4"
+  }
+}
